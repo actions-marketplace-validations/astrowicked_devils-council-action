@@ -18,9 +18,9 @@ inputs:
     required: false
     default: 'both'
   provider:
-    description: 'LLM provider: anthropic (direct API) or bedrock (AWS Bedrock)'
+    description: 'LLM provider: auto (detect from credentials), anthropic, bedrock, or github-models'
     required: false
-    default: 'anthropic'
+    default: 'auto'
   model:
     description: 'Model to use for persona agents (default: claude-sonnet-4-20250514 for anthropic, us.anthropic.claude-sonnet-4-20250514-v1:0 for bedrock)'
     required: false
@@ -61,24 +61,47 @@ inputs:
 outputs:
   blocker-count:
     description: 'Number of BLOCKER-severity findings'
-    value: ${{ steps.review.outputs.blocker_count }}
+    value: ${{ steps.review.outputs.blocker_count || steps.free-review.outputs.blocker_count || '0' }}
   major-count:
     description: 'Number of MAJOR-severity findings'
-    value: ${{ steps.review.outputs.major_count }}
+    value: ${{ steps.review.outputs.major_count || steps.free-review.outputs.major_count || '0' }}
   verdict:
     description: 'Overall verdict: BLOCK, WARN, or PASS'
-    value: ${{ steps.review.outputs.verdict }}
+    value: ${{ steps.review.outputs.verdict || steps.free-review.outputs.verdict || 'PASS' }}
   synthesis-path:
-    description: 'Path to the SYNTHESIS.md output'
+    description: 'Path to the SYNTHESIS.md output (empty for free tier)'
     value: ${{ steps.review.outputs.synthesis_path }}
   report-path:
     description: 'Path to the HTML report (if python3 available)'
     value: ${{ steps.review.outputs.report_path }}
+  provider:
+    description: 'Provider that was used: anthropic, bedrock, or github-models'
+    value: ${{ steps.detect-provider.outputs.provider }}
 
 runs:
   using: 'composite'
   steps:
+    - name: Detect provider
+      id: detect-provider
+      shell: bash
+      env:
+        INPUT_PROVIDER: ${{ inputs.provider }}
+        INPUT_ANTHROPIC_KEY: ${{ inputs.anthropic-api-key }}
+        INPUT_AWS_KEY: ${{ inputs.aws-access-key-id }}
+      run: |
+        if [ "$INPUT_PROVIDER" != "auto" ]; then
+          echo "provider=$INPUT_PROVIDER" >> "$GITHUB_OUTPUT"
+        elif [ -n "$INPUT_ANTHROPIC_KEY" ]; then
+          echo "provider=anthropic" >> "$GITHUB_OUTPUT"
+        elif [ -n "$INPUT_AWS_KEY" ]; then
+          echo "provider=bedrock" >> "$GITHUB_OUTPUT"
+        else
+          echo "provider=github-models" >> "$GITHUB_OUTPUT"
+          echo "::notice::No API key provided — using GitHub Models free tier (2 personas, gpt-4.1-mini)"
+        fi
+
     - name: Install OpenCode + devils-council plugin
+      if: steps.detect-provider.outputs.provider != 'github-models'
       shell: bash
       env:
         INPUT_PROVIDER: ${{ inputs.provider }}
@@ -185,7 +208,7 @@ runs:
 
     - name: Run council review
       id: review
-      if: steps.artifact.outputs.target != ''
+      if: steps.artifact.outputs.target != '' && steps.detect-provider.outputs.provider != 'github-models'
       shell: bash
       env:
         ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
@@ -244,6 +267,115 @@ runs:
         else
           echo "verdict=PASS" >> "$GITHUB_OUTPUT"
         fi
+
+    - name: Run free-tier review (GitHub Models)
+      id: free-review
+      if: steps.artifact.outputs.target != '' && steps.detect-provider.outputs.provider == 'github-models'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        TARGET: ${{ steps.artifact.outputs.target }}
+        TYPE: ${{ steps.artifact.outputs.type }}
+      run: |
+        set -euo pipefail
+
+        echo "::group::Devils Council Quick Scan (GitHub Models free tier)"
+
+        # Create run directory
+        RUN_DIR=".council/$(date -u +%Y%m%dT%H%M%SZ)-quick-scan"
+        mkdir -p "$RUN_DIR"
+        cp "$TARGET" "$RUN_DIR/INPUT.md"
+
+        ARTIFACT=$(cat "$TARGET")
+
+        # Download persona prompts
+        for PERSONA in staff-engineer sre; do
+          PROMPT_URL="https://raw.githubusercontent.com/astrowicked/devils-council/main/agents/${PERSONA}.md"
+          RAW=$(curl -sL "$PROMPT_URL")
+          # Extract body after YAML frontmatter (skip content between first and second ---)
+          SYSTEM_PROMPT=$(echo "$RAW" | awk '/^---$/{n++; next} n>=2{print}')
+
+          echo "Running ${PERSONA}..."
+
+          RESPONSE=$(curl -s -w "\n%{http_code}" -X POST \
+            "https://models.inference.ai.azure.com/chat/completions" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Content-Type: application/json" \
+            --data @- <<PAYLOAD
+        {
+          "model": "gpt-4.1-mini",
+          "messages": [
+            {"role": "system", "content": $(echo "$SYSTEM_PROMPT" | python3 -c "import json,sys; print(json.dumps(sys.stdin.read()))")},
+            {"role": "user", "content": $(echo "$ARTIFACT" | python3 -c "import json,sys; print(json.dumps(sys.stdin.read()))")}
+          ],
+          "temperature": 0.3
+        }
+        PAYLOAD
+          )
+
+          HTTP_CODE=$(echo "$RESPONSE" | tail -1)
+          BODY=$(echo "$RESPONSE" | sed '$d')
+
+          if [ "$HTTP_CODE" = "401" ] || [ "$HTTP_CODE" = "403" ]; then
+            echo "::error::GitHub Models returned $HTTP_CODE. Add 'permissions: models: read' to your workflow."
+            echo "::error::See: https://github.com/astrowicked/devils-council-action#zero-config-free-tier"
+            echo "blocker_count=0" >> "$GITHUB_OUTPUT"
+            echo "major_count=0" >> "$GITHUB_OUTPUT"
+            echo "verdict=PASS" >> "$GITHUB_OUTPUT"
+            echo "free_tier_failed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "::warning::GitHub Models returned $HTTP_CODE for ${PERSONA}. Skipping."
+            continue
+          fi
+
+          # Extract content from response
+          CONTENT=$(echo "$BODY" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d['choices'][0]['message']['content'])")
+
+          # Write scorecard — wrap in proper frontmatter if model didn't include it
+          if echo "$CONTENT" | head -1 | grep -q "^---"; then
+            echo "$CONTENT" > "$RUN_DIR/${PERSONA}.md"
+          else
+            cat > "$RUN_DIR/${PERSONA}.md" <<SCORECARD
+        ---
+        persona: ${PERSONA}
+        $(echo "$CONTENT" | grep -A 1000 "^findings:" | head -100)
+        ---
+
+        $(echo "$CONTENT" | grep -v "^findings:" | grep -v "^  - " | grep -v "^    ")
+        SCORECARD
+          fi
+
+          echo "  ✓ ${PERSONA} complete"
+        done
+
+        # Count findings
+        BLOCKERS=0
+        MAJORS=0
+        for scorecard in "$RUN_DIR"/*.md; do
+          [ -f "$scorecard" ] || continue
+          case "$(basename "$scorecard")" in INPUT.md) continue ;; esac
+          BLOCKERS=$((BLOCKERS + $(grep -c 'severity: blocker' "$scorecard" 2>/dev/null || echo 0)))
+          MAJORS=$((MAJORS + $(grep -c 'severity: major' "$scorecard" 2>/dev/null || echo 0)))
+        done
+
+        echo "blocker_count=$BLOCKERS" >> "$GITHUB_OUTPUT"
+        echo "major_count=$MAJORS" >> "$GITHUB_OUTPUT"
+        echo "free_tier_failed=false" >> "$GITHUB_OUTPUT"
+
+        if [ "$BLOCKERS" -gt 0 ]; then
+          echo "verdict=BLOCK" >> "$GITHUB_OUTPUT"
+        elif [ "$MAJORS" -gt 0 ]; then
+          echo "verdict=WARN" >> "$GITHUB_OUTPUT"
+        else
+          echo "verdict=PASS" >> "$GITHUB_OUTPUT"
+        fi
+
+        echo "run_dir=$RUN_DIR" >> "$GITHUB_OUTPUT"
+        echo "::endgroup::"
+        echo "Quick scan complete: $BLOCKERS blockers, $MAJORS majors"
 
     - name: Post inline review comments
       if: |
@@ -477,4 +609,82 @@ runs:
           gh api "repos/${{ github.repository }}/issues/${PR_NUMBER}/comments" \
             -X POST -F "body=@/tmp/dc-comment.md"
           echo "::notice::Posted council review comment"
+        fi
+
+    - name: Post free-tier PR summary comment
+      if: |
+        github.event_name == 'pull_request' &&
+        steps.detect-provider.outputs.provider == 'github-models' &&
+        steps.free-review.outputs.free_tier_failed != 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        RUN_DIR: ${{ steps.free-review.outputs.run_dir }}
+        BLOCKERS: ${{ steps.free-review.outputs.blocker_count }}
+        MAJORS: ${{ steps.free-review.outputs.major_count }}
+        VERDICT: ${{ steps.free-review.outputs.verdict }}
+      run: |
+        set -euo pipefail
+
+        PR_NUMBER="${{ github.event.pull_request.number }}"
+
+        ICON="PASS"
+        if [ "$VERDICT" = "BLOCK" ]; then
+          ICON="BLOCK"
+        elif [ "$VERDICT" = "WARN" ]; then
+          ICON="WARN"
+        fi
+
+        {
+          echo "## Devils Council Quick Scan: ${ICON}"
+          echo ""
+          echo "| Severity | Count |"
+          echo "|----------|-------|"
+          echo "| Blockers | $BLOCKERS |"
+          echo "| Major | $MAJORS |"
+          echo ""
+
+          # Include findings from scorecards
+          for scorecard in "$RUN_DIR"/*.md; do
+            [ -f "$scorecard" ] || continue
+            case "$(basename "$scorecard")" in INPUT.md) continue ;; esac
+            PERSONA=$(basename "$scorecard" .md)
+            echo "### ${PERSONA}"
+            echo ""
+            # Extract claims from YAML
+            python3 -c "
+        import yaml, sys
+        content = open('$scorecard').read()
+        if content.startswith('---\n'):
+            end = content.index('\n---\n', 4)
+            fm = yaml.safe_load(content[4:end])
+            if fm and 'findings' in fm:
+                for f in fm.get('findings', []):
+                    sev = f.get('severity', 'nit').upper()
+                    claim = f.get('claim', '')
+                    ask = f.get('ask', '')
+                    print(f'- **[{sev}]** {claim}')
+                    if ask:
+                        print(f'  > {ask}')
+                    print()
+        " 2>/dev/null || echo "_(could not parse scorecard)_"
+          done
+
+          echo "---"
+          echo "⚡ **Quick scan** (2 of 4 personas · GitHub Models free tier) · [Full review →](https://github.com/astrowicked/devils-council-action#premium-review) requires \`ANTHROPIC_API_KEY\` for all 4 personas + Security/FinOps bench"
+          echo ""
+          echo "*Reviewed by [Devils Council](https://github.com/astrowicked/devils-council) · [⭐ Star](https://github.com/astrowicked/devils-council) · [Was this useful?](https://github.com/astrowicked/devils-council/discussions/new?category=general&title=Feedback:+Quick+Scan)*"
+        } > /tmp/dc-comment.md
+
+        EXISTING=$(gh api "repos/${{ github.repository }}/issues/${PR_NUMBER}/comments" \
+          --jq '.[] | select(.body | contains("Devils Council")) | .id' | head -1 || true)
+
+        if [ -n "$EXISTING" ]; then
+          gh api "repos/${{ github.repository }}/issues/comments/${EXISTING}" \
+            -X PATCH -F "body=@/tmp/dc-comment.md"
+          echo "::notice::Updated existing quick scan comment"
+        else
+          gh api "repos/${{ github.repository }}/issues/${PR_NUMBER}/comments" \
+            -X POST -F "body=@/tmp/dc-comment.md"
+          echo "::notice::Posted quick scan comment"
         fi
