@@ -1,5 +1,5 @@
 name: 'Devils Council Review'
-description: 'Adversarial AI review of plans and code — 4 expert personas find what you missed before you ship.'
+description: 'Senior-level AI code review — 4 expert personas review your PR in 48 seconds with line-level findings.'
 branding:
   icon: 'shield'
   color: 'red'
@@ -401,7 +401,7 @@ runs:
         review = {
             "commit_id": commit_sha,
             "event": event,
-            "body": body or "Devils Council adversarial review complete.",
+            "body": body or "Devils Council review complete. [⭐ Star](https://github.com/astrowicked/devils-council) · [Feedback](https://github.com/astrowicked/devils-council/discussions/new?category=general&title=Feedback:+Devils+Council+Review)",
             "comments": []
         }
 
@@ -463,7 +463,7 @@ runs:
           echo "</details>"
           echo ""
           echo "---"
-          echo "*Reviewed by [Devils Council](https://github.com/astrowicked/devils-council) — adversarial AI review*"
+          echo "*Reviewed by [Devils Council](https://github.com/astrowicked/devils-council) ⚡ AI code review with senior-level personas · [⭐ Star](https://github.com/astrowicked/devils-council) · [Was this useful?](https://github.com/astrowicked/devils-council/discussions/new?category=general&title=Feedback:+Devils+Council+Review)*"
         } > /tmp/dc-comment.md
 
         EXISTING=$(gh api "repos/${{ github.repository }}/issues/${PR_NUMBER}/comments" \
