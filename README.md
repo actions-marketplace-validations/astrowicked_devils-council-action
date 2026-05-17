@@ -1,6 +1,6 @@
 # Devils Council GitHub Action
 
-> Adversarial AI review of plans and code — 4 expert personas find what you missed before you ship.
+> Senior-level AI code review — 4 expert personas review your PR in 48 seconds with line-level findings.
 
 Posts review findings as inline PR comments on the exact lines that need attention. Catches architectural gaps, security issues, over-engineering, and missing operational details automatically on every PR.
 
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: astrowicked/devils-council-action@v1
+      - uses: astrowicked/devils-council-action@v2
         with:
           anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
 ```
@@ -33,7 +33,7 @@ That's it. The action fetches the PR diff, runs the full council, and posts find
 ### Review code (default — auto-fetches PR diff)
 
 ```yaml
-- uses: astrowicked/devils-council-action@v1
+- uses: astrowicked/devils-council-action@v2
   with:
     anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
     # artifact defaults to 'pr-diff' — auto-fetches the PR diff
@@ -43,7 +43,7 @@ That's it. The action fetches the PR diff, runs the full council, and posts find
 ### Review plans on PR
 
 ```yaml
-- uses: astrowicked/devils-council-action@v1
+- uses: astrowicked/devils-council-action@v2
   with:
     artifact: '.planning/**/PLAN.md'
     type: plan
@@ -54,7 +54,7 @@ That's it. The action fetches the PR diff, runs the full council, and posts find
 ### AWS Bedrock
 
 ```yaml
-- uses: astrowicked/devils-council-action@v1
+- uses: astrowicked/devils-council-action@v2
   with:
     provider: bedrock
     aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
@@ -70,7 +70,7 @@ Or with OIDC (recommended):
     role-to-assume: arn:aws:iam::123456789012:role/github-actions-dc-review
     aws-region: us-east-1
 
-- uses: astrowicked/devils-council-action@v1
+- uses: astrowicked/devils-council-action@v2
   with:
     provider: bedrock
     # Uses ambient credentials from configure-aws-credentials
@@ -79,7 +79,7 @@ Or with OIDC (recommended):
 ### Block merge on blockers
 
 ```yaml
-- uses: astrowicked/devils-council-action@v1
+- uses: astrowicked/devils-council-action@v2
   id: review
   with:
     anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
