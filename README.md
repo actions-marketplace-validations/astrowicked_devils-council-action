@@ -4,7 +4,7 @@
 
 Posts review findings as inline PR comments on the exact lines that need attention. Catches architectural gaps, security issues, over-engineering, and missing operational details automatically on every PR.
 
-## Quick Start: Code Review on Every PR
+## Zero-Config Free Tier (no API key needed)
 
 ```yaml
 name: Code Review
@@ -16,15 +16,25 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
+      models: read          # Enables GitHub Models free tier
     steps:
       - uses: actions/checkout@v4
+      - uses: astrowicked/devils-council-action@v2
+```
 
+**That's it.** No API key, no secrets, no signup. The action uses GitHub Models (`gpt-4.1-mini`) via your workflow's built-in token. You get a quick scan from 2 personas (Staff Engineer + SRE) on every PR.
+
+---
+
+## Premium Review (full council, 4 personas + bench)
+
+```yaml
       - uses: astrowicked/devils-council-action@v2
         with:
           anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
 ```
 
-That's it. The action fetches the PR diff, runs the full council, and posts findings as inline review comments on the relevant lines. Blockers appear as `REQUEST_CHANGES`; majors and minors as `COMMENT`.
+Add your Anthropic API key for the full experience: all 4 core personas + signal-triggered specialists (Security, FinOps, Air-Gap, Performance) + Council Chair synthesis with inline line-level comments.
 
 ---
 
