@@ -1,0 +1,71 @@
+name: Telemetry Smoke Test
+
+# Manually-dispatchable smoke test for the fire-and-forget POST contract
+# (Phase 4 SC#1 / ACT-02). Verifies that a POST to an unreachable endpoint
+# completes in <= 4 wall-clock seconds and the step still exits 0.
+#
+# This workflow uses the SAME curl flags as the production action.yml
+# `Emit telemetry event` step. Run before any v2.2.x release to confirm
+# the fire-and-forget budget is mechanically enforced.
+
+on:
+  workflow_dispatch:
+    inputs:
+      endpoint:
+        description: 'Endpoint to POST to (default: unreachable IP for fire-and-forget test)'
+        required: true
+        default: 'https://10.255.255.1/v1/events'
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Synthesize minimal payload
+        run: |
+          mkdir -p /tmp
+          cat > /tmp/dc-telemetry-payload.json <<'JSON'
+          {
+            "event_type": "review.completed",
+            "owner_repo": "astrowicked/devils-council-action",
+            "payload": {
+              "schema_version": 1,
+              "ts": "2026-05-18T00:00:00.000Z",
+              "source": "action",
+              "runtime": "action-shell",
+              "client_version": "smoke-test",
+              "blocker_count": 0,
+              "major_count": 0,
+              "minor_count": 0,
+              "nit_count": 0,
+              "findings_total": 0,
+              "findings_dropped": 0,
+              "triggered_bench": [],
+              "duration_s": 0
+            }
+          }
+          JSON
+
+      - name: POST with 3s budget against ${{ inputs.endpoint }} (must not block)
+        env:
+          ENDPOINT: ${{ inputs.endpoint }}
+        run: |
+          set -uo pipefail
+          START=$(date +%s)
+          HTTP_CODE=$(curl --max-time 3 --connect-timeout 2 \
+            --silent --show-error \
+            --output /dev/null \
+            --write-out '%{http_code}' \
+            -X POST -H 'Content-Type: application/json' \
+            --data-binary @/tmp/dc-telemetry-payload.json \
+            "$ENDPOINT" 2>/dev/null || echo "000")
+          END=$(date +%s)
+          ELAPSED=$((END - START))
+          echo "::notice::POST completed in ${ELAPSED}s with HTTP $HTTP_CODE"
+          if [ "$ELAPSED" -gt 5 ]; then
+            echo "::error::Fire-and-forget contract violated: POST took ${ELAPSED}s (>5s budget)"
+            exit 1
+          fi
+          # MUST exit 0 even when POST fails — this is the contract.
+          exit 0

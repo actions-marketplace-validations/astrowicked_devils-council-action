@@ -57,6 +57,14 @@ inputs:
     description: 'Comma-separated file patterns to exclude from code review (e.g. "*.lock,dist/**")'
     required: false
     default: '*.lock,package-lock.json,*.min.js,*.min.css'
+  telemetry:
+    description: 'Emit anonymous, opt-in usage events to dc-telemetry. See the Telemetry section of the README. Default OFF.'
+    required: false
+    default: 'false'
+  telemetry-endpoint:
+    description: 'Telemetry collector endpoint (override to self-host). Honored only when telemetry: true and DO_NOT_TRACK is not set.'
+    required: false
+    default: 'https://dc-telemetry.pub.andyjwoodard.net/v1/events'
 
 outputs:
   blocker-count:
@@ -205,6 +213,18 @@ runs:
             echo "type=$TYPE_INPUT" >> "$GITHUB_OUTPUT"
           fi
         fi
+
+    - name: Record review start timestamp
+      id: telemetry-start
+      shell: bash
+      run: |
+        # Capture wall-clock at council-step entry. Telemetry-prep computes
+        # duration_s = now - REVIEW_START_TS so the payload carries real timing
+        # data (W-04-01). Exporting via $GITHUB_ENV makes it available to all
+        # subsequent steps. Always runs (not gated on telemetry input) so the
+        # timestamp is present whether or not the user opts in — the value
+        # itself never leaves the runner unless telemetry is on.
+        echo "REVIEW_START_TS=$(date +%s)" >> "$GITHUB_ENV"
 
     - name: Run council review
       id: review
@@ -554,6 +574,307 @@ runs:
         gh api "repos/${{ github.repository }}/pulls/${PR_NUMBER}/reviews" \
           --input /tmp/dc-review-payload.json \
           || echo "::warning::Failed to post inline review (token may lack pull-requests:write)"
+
+    - name: Build telemetry payload + feedback-targets.json
+      id: telemetry-prep
+      if: always()
+      shell: bash
+      env:
+        SYNTHESIS: ${{ steps.review.outputs.synthesis_path }}
+        FREE_RUN_DIR: ${{ steps.free-review.outputs.run_dir }}
+        FREE_TIER_FAILED: ${{ steps.free-review.outputs.free_tier_failed }}
+        BLOCKERS: ${{ steps.review.outputs.blocker_count || steps.free-review.outputs.blocker_count || '0' }}
+        MAJORS: ${{ steps.review.outputs.major_count || steps.free-review.outputs.major_count || '0' }}
+        PROVIDER: ${{ steps.detect-provider.outputs.provider }}
+        MODEL: ${{ inputs.model }}
+        REPO: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        COMMIT_SHA: ${{ github.event.pull_request.head.sha }}
+        RUN_ID: ${{ github.run_id }}
+        ACTION_REF: ${{ github.action_ref }}
+        SEVERITY_THRESHOLD: ${{ inputs.severity-threshold }}
+        MAX_FINDINGS: ${{ inputs.max-findings }}
+        # REVIEW_START_TS is exported by the `Record review start timestamp`
+        # step via $GITHUB_ENV and inherited here automatically.
+        # NOTE: verdict is intentionally NOT collected in the wire payload —
+        # downstream dashboards derive it from counts. Keeps source-of-finding
+        # reasoning out of the data plane.
+      run: |
+        set -euo pipefail
+
+        # Resolve client_version: prefer github.action_ref when it's a vX.Y.Z tag,
+        # otherwise fall back to the hard-coded current action version.
+        CLIENT_VERSION="${ACTION_REF:-}"
+        case "$CLIENT_VERSION" in
+          v[0-9]*) : ;;
+          *) CLIENT_VERSION="v2.3.0" ;;
+        esac
+
+        TS_NOW=$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)
+
+        # Determine effective RUN_DIR: prefer premium synthesis path, fall
+        # back to free-tier run_dir, else mark as failed.
+        EFFECTIVE_RUN_DIR=""
+        if [ -n "${SYNTHESIS:-}" ]; then
+          EFFECTIVE_RUN_DIR=$(dirname "$SYNTHESIS")
+        elif [ -n "${FREE_RUN_DIR:-}" ] && [ "${FREE_TIER_FAILED:-}" != "true" ]; then
+          EFFECTIVE_RUN_DIR="$FREE_RUN_DIR"
+        fi
+
+        # Resolve effective model: free-tier always uses gpt-4.1-mini.
+        if [ "$PROVIDER" = "github-models" ]; then
+          EFFECTIVE_MODEL="gpt-4.1-mini"
+        else
+          EFFECTIVE_MODEL="$MODEL"
+        fi
+
+        if [ -z "$EFFECTIVE_RUN_DIR" ]; then
+          # Failure path — emit review.failed payload with explicit error_class + stage.
+          python3 - "$REPO" "$TS_NOW" "$CLIENT_VERSION" > /tmp/dc-telemetry-payload.json << 'PYEOF'
+        import json, sys
+        repo, ts, ver = sys.argv[1], sys.argv[2], sys.argv[3]
+        envelope = {
+            "event_type": "review.failed",
+            "owner_repo": repo,
+            "payload": {
+                "schema_version": 1,
+                "ts": ts,
+                "source": "action",
+                "runtime": "action-shell",
+                "client_version": ver,
+                "error_class": "synthesis-failed",
+                "stage": "synthesis",
+            },
+        }
+        print(json.dumps(envelope))
+        PYEOF
+        else
+          # Success path — walk scorecards in EFFECTIVE_RUN_DIR (premium SYNTHESIS
+          # dirname OR free-tier run_dir). Both paths produce compatible YAML-
+          # frontmatter scorecards with a `findings:` list.
+          RUN_DIR="$EFFECTIVE_RUN_DIR"
+          REVIEW_START_TS="${REVIEW_START_TS:-0}"
+          python3 - "$REPO" "$TS_NOW" "$CLIENT_VERSION" "$RUN_DIR" "$BLOCKERS" "$MAJORS" "$PROVIDER" "$EFFECTIVE_MODEL" "$PR_NUMBER" "$COMMIT_SHA" "$RUN_ID" "$SEVERITY_THRESHOLD" "$MAX_FINDINGS" "$REVIEW_START_TS" << 'PYEOF'
+        import json, sys, os, re, time
+
+        (repo, ts, ver, run_dir, blockers, majors,
+         provider, model, pr_number, commit_sha, run_id,
+         threshold, max_findings, review_start_ts) = sys.argv[1:15]
+
+        try:
+            import yaml
+            HAVE_YAML = True
+        except ImportError:
+            HAVE_YAML = False
+
+        # W-04-04 — if PyYAML is unavailable at runtime we CANNOT parse
+        # scorecards. Fail closed to review.failed/prep-failed rather than
+        # silently emitting a zero-count review.completed.
+        if not HAVE_YAML:
+            print("::notice::telemetry: pyyaml unavailable, scorecard counts unparseable, emitting review.failed", file=sys.stderr)
+            envelope = {
+                "event_type": "review.failed",
+                "owner_repo": repo,
+                "payload": {
+                    "schema_version": 1,
+                    "ts": ts,
+                    "source": "action",
+                    "runtime": "action-shell",
+                    "client_version": ver,
+                    "error_class": "prep-failed",
+                    "stage": "prep",
+                },
+            }
+            with open("/tmp/dc-telemetry-payload.json", "w") as f:
+                json.dump(envelope, f)
+            feedback = {
+                "schema_version": 1,
+                "repo": repo,
+                "pr_number": int(pr_number) if pr_number and pr_number.isdigit() else None,
+                "commit_sha": commit_sha or None,
+                "ts": ts,
+                "run_id": int(run_id) if run_id and run_id.isdigit() else None,
+                "comments": [],
+            }
+            with open("/tmp/dc-feedback-targets.json", "w") as f:
+                json.dump(feedback, f)
+            sys.exit(0)
+
+        severity_order = {"blocker": 0, "major": 1, "minor": 2, "nit": 3}
+        threshold_level = severity_order.get(threshold, 1)
+        max_findings_int = int(max_findings) if max_findings.isdigit() else 20
+
+        minor_count = 0
+        nit_count = 0
+        findings_total = 0
+        triggered_bench = []
+        feedback_comments = []
+
+        if os.path.isdir(run_dir):
+            for md_file in sorted(os.listdir(run_dir)):
+                if not md_file.endswith(".md"):
+                    continue
+                if md_file in ("INPUT.md", "SYNTHESIS.md") or md_file.startswith("MANIFEST"):
+                    continue
+                path = os.path.join(run_dir, md_file)
+                with open(path) as f:
+                    content = f.read()
+                if not content.startswith("---\n"):
+                    continue
+                try:
+                    end_idx = content.index("\n---\n", 4)
+                    fm = yaml.safe_load(content[4:end_idx]) or {}
+                except (ValueError, yaml.YAMLError):
+                    continue
+                findings = fm.get("findings") or []
+                if not findings:
+                    continue
+                persona = fm.get("persona", md_file.replace(".md", ""))
+                triggered_bench.append(persona)
+                for finding in findings:
+                    findings_total += 1
+                    sev = finding.get("severity", "nit")
+                    if sev == "minor":
+                        minor_count += 1
+                    elif sev == "nit":
+                        nit_count += 1
+                    target = finding.get("target", "") or ""
+                    fid = finding.get("id", "") or ""
+                    category = finding.get("category", "") or ""
+                    file_match = re.match(r'^([^:]+\.\w+):(\d+)', target)
+                    comment_type = "inline" if file_match else "general"
+                    feedback_comments.append({
+                        "comment_id": None,
+                        "comment_type": comment_type,
+                        "persona": persona,
+                        "finding_id": fid,
+                        "severity": sev,
+                        "category": category,
+                    })
+
+        dropped_by_threshold = sum(1 for c in feedback_comments
+                                    if severity_order.get(c["severity"], 3) > threshold_level)
+        kept_after_threshold = findings_total - dropped_by_threshold
+        dropped_by_truncation = max(0, kept_after_threshold - max_findings_int)
+        findings_dropped = dropped_by_threshold + dropped_by_truncation
+
+        try:
+            start_ts = int(review_start_ts)
+        except (TypeError, ValueError):
+            start_ts = 0
+        duration_s = max(0, int(time.time()) - start_ts) if start_ts > 0 else 0
+
+        # NOTE: verdict deliberately omitted from payload. Derive from counts:
+        # blocker_count > 0 → BLOCK, major_count > 0 → WARN, else PASS.
+        envelope = {
+            "event_type": "review.completed",
+            "owner_repo": repo,
+            "payload": {
+                "schema_version": 1,
+                "ts": ts,
+                "source": "action",
+                "runtime": "action-shell",
+                "client_version": ver,
+                "provider": provider or None,
+                "model": model or None,
+                "blocker_count": int(blockers) if blockers.isdigit() else 0,
+                "major_count": int(majors) if majors.isdigit() else 0,
+                "minor_count": minor_count,
+                "nit_count": nit_count,
+                "findings_total": findings_total,
+                "findings_dropped": findings_dropped,
+                "triggered_bench": sorted(set(triggered_bench)),
+                "duration_s": duration_s,
+            },
+        }
+
+        with open("/tmp/dc-telemetry-payload.json", "w") as f:
+            json.dump(envelope, f)
+
+        feedback = {
+            "schema_version": 1,
+            "repo": repo,
+            "pr_number": int(pr_number) if pr_number and pr_number.isdigit() else None,
+            "commit_sha": commit_sha or None,
+            "ts": ts,
+            "run_id": int(run_id) if run_id and run_id.isdigit() else None,
+            "comments": feedback_comments,
+        }
+        with open("/tmp/dc-feedback-targets.json", "w") as f:
+            json.dump(feedback, f)
+        PYEOF
+
+          # Failsafe — synthesize a minimal review.failed envelope if Python
+          # exited without writing the telemetry payload for any reason.
+          if [ ! -s /tmp/dc-telemetry-payload.json ]; then
+            cat > /tmp/dc-telemetry-payload.json <<EOF
+        {"event_type":"review.failed","owner_repo":"$REPO","payload":{"schema_version":1,"ts":"$TS_NOW","source":"action","runtime":"action-shell","client_version":"$CLIENT_VERSION","error_class":"prep-failed","stage":"prep"}}
+        EOF
+          fi
+        fi
+
+        # Always ensure feedback-targets.json exists.
+        if [ ! -s /tmp/dc-feedback-targets.json ]; then
+          cat > /tmp/dc-feedback-targets.json <<EOF
+        {"schema_version":1,"repo":"$REPO","pr_number":${PR_NUMBER:-null},"commit_sha":"${COMMIT_SHA:-}","ts":"$TS_NOW","run_id":${RUN_ID:-null},"comments":[]}
+        EOF
+        fi
+
+    - name: Emit telemetry event
+      if: inputs.telemetry == 'true' && env.DO_NOT_TRACK != '1'
+      shell: bash
+      env:
+        ENDPOINT: ${{ inputs.telemetry-endpoint }}
+      run: |
+        set -uo pipefail
+
+        # Endpoint allowlist — refuse non-https schemes to avoid an operator
+        # pointing the action at internal metadata IPs or SSRF surfaces.
+        case "$ENDPOINT" in
+          https://*) : ;;
+          *) echo "::notice::telemetry POST failed: endpoint must be https:// (got non-https scheme); skipping send"; exit 0 ;;
+        esac
+
+        if [ ! -s /tmp/dc-telemetry-payload.json ]; then
+          echo "::notice::telemetry POST skipped: no payload file"
+          exit 0
+        fi
+
+        # Fire-and-forget. Hard constraint #3: never block the action on telemetry.
+        # --max-time 3s total, --connect-timeout 2s TCP. Curl stderr captured to a
+        # tmp file so it never lands in action logs (may contain resolved IP, etc.).
+        HTTP_CODE=$(curl --max-time 3 --connect-timeout 2 \
+          --silent --show-error \
+          --output /dev/null \
+          --write-out '%{http_code}' \
+          -X POST \
+          -H 'Content-Type: application/json' \
+          --data-binary @/tmp/dc-telemetry-payload.json \
+          "$ENDPOINT" 2>/tmp/dc-telemetry-curl-err || echo "000")
+
+        # Privacy log discipline: NEVER echo the payload; NEVER echo curl stderr.
+        # Only emit the http_code classification.
+        case "$HTTP_CODE" in
+          2*)  : ;;  # success — silent per D-OPT-03
+          000) echo "::notice::telemetry POST failed: curl exit (timeout/dns/connect-refused)" ;;
+          *)   echo "::notice::telemetry POST failed: HTTP $HTTP_CODE" ;;
+        esac
+        exit 0
+
+    - name: DO_NOT_TRACK acknowledgement
+      if: inputs.telemetry == 'true' && env.DO_NOT_TRACK == '1'
+      shell: bash
+      run: |
+        echo "::notice::telemetry: DO_NOT_TRACK honored, no event sent"
+
+    - name: Upload feedback-targets artifact
+      if: always() && hashFiles('/tmp/dc-feedback-targets.json') != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: feedback-targets
+        path: /tmp/dc-feedback-targets.json
+        if-no-files-found: warn
+        retention-days: 90
 
     - name: Post PR summary comment
       if: |
